@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gp-surface-analysis"
+version = "0.1.0"
+description = "Gaussian process response-surface analysis for experimental screening data"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "matplotlib",
+    "numpy",
+    "openpyxl",
+    "pandas",
+    "plotly",
+    "scikit-image",
+    "scikit-learn",
+    "scipy",
+]
+
+[project.optional-dependencies]
+dev = ["build"]
+
+[project.scripts]
+gp-surface-analysis = "gp_surface_analysis.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
