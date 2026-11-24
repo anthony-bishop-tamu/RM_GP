@@ -184,6 +184,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.legend_handler import HandlerTuple
 from matplotlib.transforms import offset_copy
+import matplotlib.ticker as ticker
 from plotly.offline import get_plotlyjs
 from scipy.optimize import minimize
 from scipy.linalg import cho_solve
@@ -257,7 +258,7 @@ RESPONSE_LIMITS = (0.0, 1.0)
 # Fit a separate offset for each collection session (see
 # fit_session_offset_gp). False = treat every session's values as directly
 # comparable: one surface through all values exactly as measured.
-SESSION_OFFSETS = True
+SESSION_OFFSETS = False
 
 # An offset is fitted only for a session that shares at least one exact
 # condition with another session (a "bridge"). Without a bridge, the offset
@@ -1655,13 +1656,29 @@ def plot_static(grid, gp, xscaler, y_mean, y_std, optima,
                     ax.scatter([opt[PH]], [opt[HEX]], marker="*", s=380, c="purple",
                                edgecolor="k", linewidth=1, zorder=4)
 
-            ax.set_title(f"10MAG={mag}, W0={w0}  ({_n_label(sub)})", fontsize=10)
+            ax.set_title(f"10MAG:NLDE {mag:0.1f}:{100 - mag:0.1f}, W0={w0}  ({_n_label(sub)})", fontsize=13)
             if i == len(mag_levels) - 1:
-                ax.set_xlabel(PH)
+                ax.set_xlabel(PH, fontsize=15)
+                ax.tick_params(axis="x", which='major', labelsize=15)
+            else:
+                ax.set_xlabel(None)
+                ax.tick_params(axis="x", labelbottom=False)
+            ax.set_yticks(hex_lin)
             if j == 0:
-                ax.set_ylabel(HEX)
+                ax.set_ylabel(HEX, fontsize=15)
+                ax.tick_params(axis="y", which='major', labelsize=15)
+            else:
+                ax.set_ylabel(None, fontsize=15)
+                ax.tick_params(axis="y", labelleft=False)
 
-    fig.colorbar(im, ax=axes, shrink=0.6, label=RESPONSE_COL)
+            ax.xaxis.set_major_locator(ticker.MultipleLocator(0.2))
+            ax.yaxis.set_major_locator(ticker.MultipleLocator(25))
+            ax.tick_params(axis="x", which='major', width=2.5, length=6)
+            ax.tick_params(axis="y", which='major', width=2.5, length=6)
+
+    cbar = fig.colorbar(im, ax=axes, shrink=0.6, label="Amide Intensity")
+    cbar.set_label(RESPONSE_COL, fontsize=15)
+    cbar.ax.tick_params(labelsize=15)
     fig.suptitle(
         "Gaussian-process-predicted Normalized Sum surface: pH x Hexanol,\n"
         "faceted by the tested 10MAG x W0 combinations "
@@ -1735,14 +1752,29 @@ def plot_static_std(grid, gp, xscaler, y_mean, y_std, optima,
                     ax.scatter([opt[PH]], [opt[HEX]], marker="*", s=380, c="purple",
                                edgecolor="k", linewidth=1, zorder=4)
 
-            ax.set_title(f"10MAG={mag}, W0={w0}  ({_n_label(sub)})", fontsize=10)
+            ax.set_title(f"10MAG:NLDE {mag:0.1f}:{100-mag:0.1f}, W0={w0}  ({_n_label(sub)})", fontsize=15)
             if i == len(mag_levels) - 1:
-                ax.set_xlabel(PH)
+                ax.set_xlabel(PH, fontsize=15)
+                ax.tick_params(axis="x", which='major', labelsize=15)
+            else:
+                ax.set_xlabel(None)
+                ax.tick_params(axis="x", labelbottom=False)
+            ax.set_yticks(hex_lin)
             if j == 0:
-                ax.set_ylabel(HEX)
+                ax.set_ylabel(HEX, fontsize=15)
+                ax.tick_params(axis="y", which='major', labelsize=15)
+            else:
+                ax.set_ylabel(None, fontsize=15)
+                ax.tick_params(axis="y", labelleft=False)
 
-    fig.colorbar(im, ax=axes, shrink=0.6,
-                 label=f"sd_true_value (uncertainty of the true {RESPONSE_COL})")
+            ax.xaxis.set_major_locator(ticker.MultipleLocator(0.2))
+            ax.yaxis.set_major_locator(ticker.MultipleLocator(25))
+            ax.tick_params(axis="x", which='major', width=2.5, length=6)
+            ax.tick_params(axis="y", which='major', width=2.5, length=6)
+
+    cbar = fig.colorbar(im, ax=axes, shrink=0.6, label="Amide Intensity")
+    cbar.set_label(RESPONSE_COL, fontsize=15)
+    cbar.ax.tick_params(labelsize=15)
     fig.suptitle(
         "GP uncertainty about the TRUE Normalized Sum (sd_true_value): pH x Hexanol,\n"
         "faceted by the tested 10MAG x W0 combinations "
