@@ -22,14 +22,15 @@ in `pyproject.toml` and installed automatically.
 
 ```sh
 gp-surface-analysis path/to/data.xlsx
+gp-surface-analysis path/to/data.xlsx --output-folder path/to/reports
 # Equivalent module entry point:
 python -m gp_surface_analysis path/to/data.xlsx
 ```
 
 With no path, the command uses the only `.xlsx` file in the current directory,
 ignoring Excel lock files. It reports an error if there are zero or multiple
-workbooks. All generated reports are written to the current working directory;
-use a separate working directory for each dataset to keep its reports together.
+workbooks. Reports are written to `--output-folder` (or `-o`), which is created
+if necessary. The default is the current working directory.
 
 Required spreadsheet columns:
 
@@ -50,7 +51,16 @@ For programmatic use:
 from gp_surface_analysis.analysis import main
 
 results = main("data.xlsx", n_repeats=400)
+maxima = results.tables["gp_surface_maxima.csv"]  # pandas DataFrame
+figure = results.figures["gp_surface_static.png"]  # Matplotlib Figure
+html = results.html["gp_surface_interactive.html"]  # self-contained HTML string
 ```
+
+`main` returns an `AnalysisResults` object without writing output files. It also
+exposes `gp`, `grid`, `optima`, `maxima_df`, `reg_df`, and `neighbor_results` as
+attributes. Plot functions return figures or HTML strings, and
+`report_session_offsets` returns a DataFrame. The CLI saves tables as CSV,
+figures as PNG plus SVG with editable text, and interactive reports as HTML.
 
 The original standalone `gp_surface_analysis.py` now lives in the installed
 package as `gp_surface_analysis.analysis`. Use the commands above instead of

@@ -65,7 +65,8 @@ PART A -- fit and describe the surface
      the edge of the tested range, and the closest actual tested
      condition.                             -> gp_surface_maxima.csv
 
-Every static figure (.png) is also saved as an .svg copy with the same name
+When run through the CLI, every static figure (.png) is also saved as an
+.svg copy with the same name
 (text stays editable in Illustrator / Inkscape; the color surfaces are
 embedded images at the same resolution as the .png).
 
@@ -165,13 +166,13 @@ unnamed note columns are ignored, so an annotated copy of the data sheet can
 be used directly.
 
 Run:
-    gp-surface-analysis path/to/data.xlsx
+    gp-surface-analysis path/to/data.xlsx --output-folder reports
 or:
     python -m gp_surface_analysis path/to/data.xlsx
 (with no path, it uses the only .xlsx file in the current directory.)
 """
 
-import os
+from dataclasses import dataclass, field
 import io
 import json
 import base64
@@ -181,6 +182,7 @@ from itertools import product
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
 from matplotlib.legend_handler import HandlerTuple
 from matplotlib.transforms import offset_copy
@@ -373,15 +375,6 @@ def _pad_axes(ax, grid):
     (x0, x1), (y0, y1) = axes_window(grid)
     ax.set_xlim(x0, x1)
     ax.set_ylim(y0, y1)
-
-
-def _save_figure(fig, out_path, dpi=150):
-    """Save a static figure as out_path (.png) plus an .svg copy beside it."""
-    fig.savefig(out_path, dpi=dpi)
-    svg_path = os.path.splitext(out_path)[0] + ".svg"
-    with plt.rc_context({"svg.fonttype": "none"}):  # keep text editable
-        fig.savefig(svg_path, dpi=dpi)
-    print(f"  (also saved as {svg_path})")
 
 
 def _is_partly_untested(grid):
@@ -1329,7 +1322,8 @@ def fit_session_offset_gp(grid, random_state=0, max_iter=10, tol=1e-3):
     return grid_adj, fit, fit_no_offset, info
 
 
-def report_session_offsets(info, out_csv="gp_session_offsets.csv"):
+def report_session_offsets(info):
+    """Print the session-offset diagnostic and return its report DataFrame."""
     ref = info["reference"]
     print(f"Per-session offsets (estimated jointly with the GP surface; reference "
           f"session = {ref}, n={info['counts'][ref]}):")
@@ -1381,8 +1375,7 @@ def report_session_offsets(info, out_csv="gp_session_offsets.csv"):
           f"conditional on the GP's fitted hyperparameters, so it's slightly "
           f"optimistic. Its uncertainty IS carried into sd_true_value and the "
           f"chance-of-being-best estimates.\n")
-    pd.DataFrame(rows).to_csv(out_csv, index=False)
-    print(f"Saved -> {out_csv}\n")
+    return pd.DataFrame(rows)
 
 
 def report_ard_importance(gp):
@@ -1615,8 +1608,8 @@ def annotate_nearest_sample(optima, grid, xscaler):
 # Normalize(vmin, vmax) is applied identically everywhere, so the colorbar,
 # every panel's background, and the overlaid data points are all guaranteed
 # to be on the same scale (RESPONSE_LIMITS; 0-1 by default).
-def plot_static(grid, gp, xscaler, y_mean, y_std, optima,
-                 out_path="gp_surface_static.png", n_grid=80):
+def plot_static(grid, gp, xscaler, y_mean, y_std, optima, n_grid=80):
+    """Return the predicted-mean Figure without writing files."""
     mag_levels, w0_levels = panel_levels(grid)
     ph_range, hex_range = plot_window(grid)
     ph_lin = np.linspace(*ph_range, n_grid)
@@ -1687,19 +1680,16 @@ def plot_static(grid, gp, xscaler, y_mean, y_std, optima,
         fontsize=12,
     )
     _add_ring_legend(fig, grid)
-    _save_figure(fig, out_path, dpi=150)
     plt.close(fig)
-    print(f"Saved static figure -> {out_path}  (color scale: {vmin:.3f} to {vmax:.3f}, "
-          f"{_limits_note()})")
+    return fig
 
 
 # --------------------------------------------------------------------------
 # 5a-std. Static visualization -- predicted uncertainty (std)
 # --------------------------------------------------------------------------
-def plot_static_std(grid, gp, xscaler, y_mean, y_std, optima,
-                     out_path="gp_surface_static_std.png", n_grid=80,
+def plot_static_std(grid, gp, xscaler, y_mean, y_std, optima, n_grid=80,
                      std_range=(0.0, 1.0), model=None):
-    """Map of sd_true_value: how uncertain the model is about the TRUE
+    """Return a Figure mapping sd_true_value: uncertainty about the TRUE
     surface at each condition (see the SurfaceModel comment). Earlier
     versions mapped the hybrid gp.predict() std instead."""
     if model is None:
@@ -1783,11 +1773,8 @@ def plot_static_std(grid, gp, xscaler, y_mean, y_std, optima,
         fontsize=12,
     )
     _add_ring_legend(fig, grid)
-    _save_figure(fig, out_path, dpi=150)
     plt.close(fig)
-    print(f"Saved static figure -> {out_path}  (background color scale: fixed "
-          f"{std_range[0]:g} to {std_range[1]:g}; data points use the response "
-          f"range {vmin:.3f} to {vmax:.3f})")
+    return fig
 
 
 # --------------------------------------------------------------------------
@@ -1921,7 +1908,8 @@ def _pie_slices_css(colors, gap_deg=7):
 
 
 def plot_interactive(grid, gp, xscaler, y_mean, y_std, optima,
-                      out_path="gp_surface_interactive.html", n_grid=70, model=None):
+                      n_grid=70, model=None):
+    """Return a self-contained interactive mean-surface HTML string."""
     if model is None:
         model = SurfaceModel(gp, xscaler, y_mean, y_std)
     mag_levels, w0_levels = panel_levels(grid)
@@ -2182,11 +2170,7 @@ def plot_interactive(grid, gp, xscaler, y_mean, y_std, optima,
 </body>
 </html>
 """
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
-    print(f"Saved interactive figure -> {out_path}  (self-contained, no external "
-          f"dependencies; color scale: {vmin:.3f} to {vmax:.3f}; "
-          f"{n_rep_conditions} replicate condition(s) shown as split markers)")
+    return html
 
 
 # --------------------------------------------------------------------------
@@ -2298,8 +2282,8 @@ def report_robustness_summary(summary_df, n_repeats):
 
 def plot_robustness_variability(grid, variability, ph_lin, hex_lin,
                                  mag_levels, w0_levels, optima,
-                                 out_path="gp_robustness_refit_variability.png",
                                  std_range=(0.0, 1.0)):
+    """Return the hold-out refit variability Figure without writing files."""
     ph_range = (float(ph_lin.min()), float(ph_lin.max()))
     hex_range = (float(hex_lin.min()), float(hex_lin.max()))
     y_all = _display_points(grid)[RESPONSE_COL].values
@@ -2347,9 +2331,8 @@ def plot_robustness_variability(grid, variability, ph_lin, hex_lin,
         fontsize=12,
     )
     _add_ring_legend(fig, grid)
-    _save_figure(fig, out_path, dpi=150)
     plt.close(fig)
-    print(f"Saved -> {out_path}")
+    return fig
 
 
 # --------------------------------------------------------------------------
@@ -2432,7 +2415,8 @@ def find_panel_local_maxima(panels, ph_lin, hex_lin, min_distance=10):
 
 
 def plot_panel_local_maxima(grid, panels, maxima_df, mag_levels, w0_levels,
-                             ph_range, hex_range, out_path="panel_local_maxima.png"):
+                             ph_range, hex_range):
+    """Return the per-panel maxima Figure without writing files."""
     y_all = _display_points(grid)[RESPONSE_COL].values
     vmin, vmax = response_limits(grid)
     norm = plt.Normalize(vmin=vmin, vmax=vmax)
@@ -2482,9 +2466,8 @@ def plot_panel_local_maxima(grid, panels, maxima_df, mag_levels, w0_levels,
         fontsize=12,
     )
     _add_ring_legend(fig, grid)
-    _save_figure(fig, out_path, dpi=150)
     plt.close(fig)
-    print(f"Saved -> {out_path}")
+    return fig
 
 
 # --------------------------------------------------------------------------
@@ -2532,7 +2515,8 @@ def region_summary(panels, mag_levels, w0_levels, ph_lin, hex_lin, threshold):
 
 def plot_followup_regions(grid, panels, optima, mag_levels, w0_levels,
                            ph_range, hex_range, PHg, HEXg, threshold, kappa,
-                           top_frac=0.10, out_path="followup_screening_regions.png"):
+                           top_frac=0.10):
+    """Return the follow-up screening regions Figure without writing files."""
     y_all = _display_points(grid)[RESPONSE_COL].values
     vmin, vmax = response_limits(grid)
     norm = plt.Normalize(vmin=vmin, vmax=vmax)
@@ -2592,9 +2576,8 @@ def plot_followup_regions(grid, panels, optima, mag_levels, w0_levels,
         fontsize=12,
     )
     _add_ring_legend(fig, grid)
-    _save_figure(fig, out_path, dpi=150)
     plt.close(fig)
-    print(f"Saved -> {out_path}")
+    return fig
 
 
 # --------------------------------------------------------------------------
@@ -2687,7 +2670,8 @@ def find_neighbor_local_maxima(grid, iv_cols=IV_COLS, response_col=RESPONSE_COL,
 
 
 def plot_neighbor_static(results, iv_cols=IV_COLS, response_col=RESPONSE_COL,
-                          mode="moore", out_path="grid_maxima_static.png"):
+                          mode="moore"):
+    """Return the grid-neighbor maxima Figure without writing files."""
     ph_col, mag_col, w0_col, hex_col = iv_cols
     ph_levels = sorted(results[ph_col].unique())
     is_max_col = f"is_local_max_{mode}"
@@ -2743,9 +2727,8 @@ def plot_neighbor_static(results, iv_cols=IV_COLS, response_col=RESPONSE_COL,
         fontsize=13,
     )
     fig.colorbar(sc, ax=axes, shrink=0.6, label=response_col)
-    _save_figure(fig, out_path, dpi=160)
     plt.close(fig)
-    print(f"Saved static figure -> {out_path}")
+    return fig
 
 
 # --------------------------------------------------------------------------
@@ -2772,8 +2755,8 @@ def _nan_to_none(a):
 def plot_gp_interactive_surface(grid, panels, maxima_df, mag_levels, w0_levels,
                                  ph_range, hex_range, ph_lin, hex_lin,
                                  response_col=RESPONSE_COL,
-                                 out_path="grid_maxima_interactive.html", model=None):
-
+                                 model=None):
+    """Return a self-contained interactive 3-D surface HTML string."""
     ph_col, mag_col, w0_col, hex_col = PH, MAG, W0, HEX
     y_all = _display_points(grid)[response_col].values
     vmin, vmax = response_limits(grid)
@@ -2980,17 +2963,38 @@ def plot_gp_interactive_surface(grid, panels, maxima_df, mag_levels, w0_levels,
 </body>
 </html>
 """
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
-    print(f"Saved interactive figure -> {out_path}")
+    return html
 
 
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
+@dataclass
+class AnalysisResults:
+    """Analysis objects and reports, held in memory without writing files.
+
+    Report dictionaries map the CLI's output filenames to DataFrames,
+    Matplotlib figures, and self-contained HTML strings respectively.
+    Figures are detached from pyplot but remain usable and saveable.
+    """
+
+    gp: GaussianProcessRegressor
+    grid: pd.DataFrame
+    optima: list
+    maxima_df: pd.DataFrame
+    reg_df: pd.DataFrame
+    neighbor_results: pd.DataFrame
+    tables: dict[str, pd.DataFrame] = field(default_factory=dict)
+    figures: dict[str, Figure] = field(default_factory=dict)
+    html: dict[str, str] = field(default_factory=dict)
+
+
 def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
-         session_offsets=None, n_repeats=400):
-    """session_offsets: fit per-session offsets when the input has a
+         session_offsets=None, n_repeats=400) -> AnalysisResults:
+    """Return AnalysisResults containing analysis objects and all reports.
+
+    No output files are written; use the CLI to save reports.
+    session_offsets: fit per-session offsets when the input has a
     Date Collected column with 2+ sessions (False = treat every session as
     directly comparable; None = use SESSION_OFFSETS at the top of the file).
     n_repeats: number of Part B2 hold-out refits (see the comment there)."""
@@ -2999,6 +3003,7 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
     # Start from a clean slate, so a second main() call in the same Python
     # session never inherits the previous run's session-adjusted labels.
     _SESSION_STATE["reference"] = None
+    tables, figures, html = {}, {}, {}
 
     # ---- Part A: fit and describe the surface ----
     grid = load_and_prepare(xlsx_path)
@@ -3016,7 +3021,7 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
     if use_sessions:
         grid, fit, fit_no_offset, sess = fit_session_offset_gp(grid)
         _SESSION_STATE["reference"] = sess["reference"]
-        report_session_offsets(sess)
+        tables["gp_session_offsets.csv"] = report_session_offsets(sess)
         _adjust_overlay_for_sessions(sess)
         row_offset = sess["row_offset"]
         session_for_model = {"B": sess["B"], "cov_beta": sess["cov_beta"]}
@@ -3091,13 +3096,14 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
           "boundary, since it has no data there. Treat those as directional "
           "leads, not confirmed optima.")
 
-    opt_df.to_csv("gp_surface_maxima.csv", index=False)
-    print("\nSaved -> gp_surface_maxima.csv\n")
+    tables["gp_surface_maxima.csv"] = opt_df
 
     # ---- Part B: visualize the surface ----
-    plot_static(grid, gp, xscaler, y_mean, y_std, optima)
-    plot_static_std(grid, gp, xscaler, y_mean, y_std, optima, model=model)
-    plot_interactive(grid, gp, xscaler, y_mean, y_std, optima, model=model)
+    figures["gp_surface_static.png"] = plot_static(grid, gp, xscaler, y_mean, y_std, optima)
+    figures["gp_surface_static_std.png"] = plot_static_std(
+        grid, gp, xscaler, y_mean, y_std, optima, model=model)
+    html["gp_surface_interactive.html"] = plot_interactive(
+        grid, gp, xscaler, y_mean, y_std, optima, model=model)
 
     # ---- Part B2: robustness to held-out data ----
     # n_repeats=30 was checked empirically and found NOT reliable enough:
@@ -3120,10 +3126,10 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
     # multiply the runtime for little benefit.)
     variability, robustness_df, rph_lin, rhex_lin = run_robustness_analysis(
         grid, mag_levels_r, w0_levels_r, ph_range_r, hex_range_r, n_repeats=n_repeats)
-    robustness_df.to_csv("gp_robustness_summary.csv", index=False)
-    print("Saved -> gp_robustness_summary.csv")
+    tables["gp_robustness_summary.csv"] = robustness_df
     report_robustness_summary(robustness_df, n_repeats)
-    plot_robustness_variability(grid, variability, rph_lin, rhex_lin,
+    figures["gp_robustness_refit_variability.png"] = plot_robustness_variability(
+                                 grid, variability, rph_lin, rhex_lin,
                                  mag_levels_r, w0_levels_r, optima)
 
     # ---- Precompute per-panel surfaces once, reused by Parts C and D ----
@@ -3139,15 +3145,15 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
                                     groups=panel_key)
         maxima_df["prob_best_in_panel"] = within
         maxima_df["prob_best_overall"] = overall
-    maxima_df.to_csv("panel_local_maxima.csv", index=False)
-    print(f"\nFound {len(maxima_df)} local maxima across the {len(panels)} panels "
-          f"(saved -> panel_local_maxima.csv):")
+    tables["panel_local_maxima.csv"] = maxima_df
+    print(f"\nFound {len(maxima_df)} local maxima across the {len(panels)} panels:")
     with pd.option_context("display.width", 220, "display.max_rows", None,
                            "display.max_columns", None):
         print(maxima_df.round(3).to_string(index=False))
     print("  prob_best_in_panel = chance each is the highest peak of its own panel; "
           "prob_best_overall = chance it's the highest of ALL the peaks listed.")
-    plot_panel_local_maxima(grid, panels, maxima_df, mag_levels, w0_levels,
+    figures["panel_local_maxima.png"] = plot_panel_local_maxima(
+                             grid, panels, maxima_df, mag_levels, w0_levels,
                              ph_range, hex_range)
 
     # ---- Part D: follow-up screening regions ----
@@ -3158,12 +3164,13 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
           f"{threshold:.4f}")
 
     reg_df = region_summary(panels, mag_levels, w0_levels, ph_lin, hex_lin, threshold)
-    reg_df.to_csv("followup_screening_regions.csv", index=False)
-    print("Follow-up region summary per panel (saved -> followup_screening_regions.csv):")
+    tables["followup_screening_regions.csv"] = reg_df
+    print("Follow-up region summary per panel:")
     with pd.option_context("display.width", 160, "display.max_rows", None):
         print(reg_df.round(3).to_string(index=False))
 
-    plot_followup_regions(grid, panels, optima, mag_levels, w0_levels,
+    figures["followup_screening_regions.png"] = plot_followup_regions(
+                           grid, panels, optima, mag_levels, w0_levels,
                            ph_range, hex_range, PHg, HEXg, threshold, kappa,
                            top_frac=top_frac)
 
@@ -3190,15 +3197,15 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
                 ["n_neighbors_moore", "is_local_max_moore", "neighbor_samples_moore",
                  "n_neighbors_von_neumann", "is_local_max_von_neumann",
                  "neighbor_samples_von_neumann"])
-    neighbor_results[out_cols].to_csv("grid_maxima_results.csv", index=False)
-    print("Saved -> grid_maxima_results.csv")
+    tables["grid_maxima_results.csv"] = neighbor_results[out_cols]
 
-    plot_neighbor_static(neighbor_results, mode="moore")
+    figures["grid_maxima_static.png"] = plot_neighbor_static(neighbor_results, mode="moore")
 
     # ---- Part F: interactive 3-D surface plot (same heteroscedastic GP as
     # everywhere else, rendered as an interactive height-surface) ----
-    plot_gp_interactive_surface(grid, panels, maxima_df, mag_levels, w0_levels,
+    html["grid_maxima_interactive.html"] = plot_gp_interactive_surface(
+                                 grid, panels, maxima_df, mag_levels, w0_levels,
                                  ph_range, hex_range, ph_lin, hex_lin, model=model)
 
-    return gp, grid, optima, maxima_df, reg_df, neighbor_results
-
+    return AnalysisResults(gp, grid, optima, maxima_df, reg_df, neighbor_results,
+                           tables=tables, figures=figures, html=html)

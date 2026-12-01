@@ -5,6 +5,29 @@ from pathlib import Path
 from typing import Sequence
 
 
+def _write_outputs(results, output_folder: Path) -> None:
+    """Serialize the in-memory reports returned by analysis.main."""
+    import matplotlib.pyplot as plt
+
+    output_folder.mkdir(parents=True, exist_ok=True)
+    for filename, table in results.tables.items():
+        path = output_folder / filename
+        table.to_csv(path, index=False)
+        print(f"Saved -> {path}")
+    for filename, figure in results.figures.items():
+        path = output_folder / filename
+        dpi = 160 if filename == "grid_maxima_static.png" else 150
+        figure.savefig(path, dpi=dpi)
+        svg_path = path.with_suffix(".svg")
+        with plt.rc_context({"svg.fonttype": "none"}):
+            figure.savefig(svg_path, dpi=dpi)
+        print(f"Saved -> {path} and {svg_path}")
+    for filename, html in results.html.items():
+        path = output_folder / filename
+        path.write_text(html, encoding="utf-8")
+        print(f"Saved -> {path}")
+
+
 def _find_input_xlsx() -> Path:
     """Find the single Excel workbook in the current working directory."""
     candidates = sorted(
@@ -26,7 +49,7 @@ def _find_input_xlsx() -> Path:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse arguments and run the analysis, writing reports to the current directory."""
+    """Run the analysis and write its reports to the requested output folder."""
     parser = argparse.ArgumentParser(
         prog="gp-surface-analysis",
         description="Fit and visualize Gaussian process response surfaces from Excel data.",
@@ -34,6 +57,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "xlsx_path", nargs="?", type=Path,
         help="input workbook (default: the only .xlsx file in the current directory)",
+    )
+    parser.add_argument(
+        "-o", "--output-folder", type=Path, default=Path("."),
+        help="folder for generated reports (default: current directory)",
     )
     args = parser.parse_args(argv)
     try:
@@ -46,5 +73,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Keep help and input validation independent of the scientific imports.
     from .analysis import main as run_analysis
 
-    run_analysis(path)
+    results = run_analysis(path)
+    _write_outputs(results, args.output_folder)
     return 0
