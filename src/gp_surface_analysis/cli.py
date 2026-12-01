@@ -55,7 +55,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Fit and visualize Gaussian process response surfaces from Excel data.",
     )
     parser.add_argument(
-        "xlsx_path", nargs="?", type=Path, required=True,
+        "--xlsx_path", type=Path, required=True,
         help="input workbook (default: the only .xlsx file in the current directory)",
     )
     parser.add_argument(
