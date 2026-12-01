@@ -59,7 +59,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="input workbook (default: the only .xlsx file in the current directory)",
     )
     parser.add_argument(
-        "-o", "--output-folder", type=Path, default=Path("."),
+        "-o", "--output-folder", type=Path,
         help="folder for generated reports (default: current directory)",
     )
     args = parser.parse_args(argv)
