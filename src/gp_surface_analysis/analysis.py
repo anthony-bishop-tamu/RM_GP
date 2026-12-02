@@ -35,26 +35,15 @@ PART A -- fit and describe the surface
      can blend together conditions that genuinely differ (e.g. one
      replicate showing protein unfolding and one not).
   2. Standardizes the 4 independent variables and fits a GP with an
-     anisotropic (ARD) Matern(nu=2.5) kernel, HETEROSCEDASTIC noise, so
-     each axis gets its own learned length scale (shorter = that variable
-     matters more) and each training point gets its own noise level
-     instead of one number pooled across the whole dataset -- see the
-     comment above fit_noise_gp() for exactly how that's estimated and
-     why it's deliberately conservative given how few true replicates
-     exist. Falls back to plain homoscedastic noise automatically if
-     there's no replicate evidence to localize at all.
-     If the input has a "Date Collected" column with 2+ sessions, the GP
-     is fit together with a per-session offset (one session reading
-     systematically higher/lower than another), estimated jointly with the
-     surface -- see fit_session_offset_gp(). Everything downstream is then
-     on the first session's scale; as-measured values are always kept and
-     shown alongside.                        -> gp_session_offsets.csv
+     anisotropic (ARD) Matern(nu=2.5) kernel and HOMOSCEDASTIC noise.
+     Each axis gets its own learned length scale (shorter = that variable
+     matters more), and one measurement-noise variance is fitted across
+     the whole dataset.
+     Responses from all collection runs are used exactly as measured.
   3. Cross-validates the GP (exact analytic leave-one-out formula -- no
      repeated refitting needed) and compares its predictive R^2/RMSE
      against plain linear regression, a full quadratic (2nd-order
-     response-surface) regression, AND the plain homoscedastic version of
-     itself, all under the same LOO scheme -- so the heteroscedastic
-     change's actual effect is visible, not just assumed.
+     response-surface) regression, all under the same LOO scheme.
   4. Finds local maxima of the FITTED SURFACE via multi-start bounded
      optimization across all 4 variables at once, clusters duplicate
      optima, and reports each with its predicted value, two separate
@@ -124,7 +113,7 @@ PART E -- grid-neighbor local maxima (model-free companion analysis)
   Compares each RAW tested condition only to its immediate neighbors in
   the ordinal 4-D grid (no GP involved) -- the original, simpler method
   this script grew out of. Kept alongside the GP analysis for comparison.
-  Uses the values exactly as measured (no session offsets), by design.
+  Uses the values exactly as measured.
       - grid_maxima_results.csv, grid_maxima_static.png
 
 PART F -- interactive 3-D surface plot (same GP as everywhere else)
@@ -156,7 +145,7 @@ INPUT
 -----
 Required columns: Sample, Normalized Sum, Surfactant pH,
 10MAG Concentration (mM), W0, Hexanol Concentration (mM).
-Optional: "Date Collected" (enables per-session offsets and shows dates on
+Optional: "Date Collected" (shows dates on
 hover), "Exp No." (shown on hover) and "[ecDHFR]" (protein concentration,
 e.g. "100 uM"; shown on hover -- only rows at FIT_PROTEIN_UM are fitted, and
 rows at any other concentration are drawn on the figures with concentric
@@ -190,7 +179,6 @@ import matplotlib.ticker as ticker
 from plotly.offline import get_plotlyjs
 from scipy.optimize import minimize
 from scipy.linalg import cho_solve
-from scipy.special import digamma, polygamma
 from skimage.feature import peak_local_max
 
 from sklearn.gaussian_process import GaussianProcessRegressor
@@ -215,10 +203,7 @@ PH, MAG, W0, HEX = IV_COLS  # short aliases used by the plotting code
 
 # Optional input columns. Neither is required; each one, if present,
 # switches on extra behavior:
-#   DATE_COL -- which collection session each sample came from. If there
-#               are 2+ sessions, the GP is fit with an explicit per-session
-#               offset (see fit_session_offset_gp) and hover labels show
-#               the date.
+#   DATE_COL -- the collection date, shown in hover labels.
 #   EXP_COL  -- the experiment/dataset number, shown in hover labels so
 #               each point can be traced back to its raw spectrum.
 DATE_COL = "Date Collected"
@@ -257,32 +242,9 @@ PANEL_LEVEL_MIN_FRACTION = 0.05
 # None = use each dataset's own data range instead.
 RESPONSE_LIMITS = (0.0, 1.0)
 
-# Fit a separate offset for each collection session (see
-# fit_session_offset_gp). False = treat every session's values as directly
-# comparable: one surface through all values exactly as measured.
-SESSION_OFFSETS = False
-
-# An offset is fitted only for a session that shares at least one exact
-# condition with another session (a "bridge"). Without a bridge, the offset
-# can't be told apart from a real difference in signal at the conditions that
-# session measured: it would simply absorb it (e.g. a follow-up session that
-# only measured the predicted best conditions, and found them better than
-# predicted). Such a session's values are used as measured instead -- assumed
-# to be on the same scale as the others -- with a note in the run log.
-# False = fit an offset for every session regardless.
-OFFSET_REQUIRES_BRIDGE = True
-
 # Ring geometry for the static figures: diameter of each ring relative to the
 # plain dot (index = number of rings).
 _RING_SCALE = (1.0, 1.6, 2.2, 2.8)
-
-# Internal columns added by load_and_prepare (never read from the file):
-#   MEASURED_COL -- the value exactly as measured, always kept untouched.
-#                   RESPONSE_COL may later be replaced by a session-adjusted
-#                   copy; MEASURED_COL never is.
-#   SESSION_COL  -- a clean string session label derived from DATE_COL.
-MEASURED_COL = "Measured " + RESPONSE_COL
-SESSION_COL = "_session"
 
 # Alternative spellings of the column headers that are accepted and renamed
 # to the canonical names above (matching ignores case and surrounding
@@ -324,25 +286,12 @@ PLOT_LIMITS = {PH: (7.0, 8.0), HEX: (0.0, 200.0)}
 # left white.
 PLOT_PAD = {PH: 0.05, HEX: 5.0}
 
-# Set by main() once the session model has (or hasn't) been fit, and read by
-# the plotting functions so every figure can say which scale it's on. None
-# means values are plotted exactly as measured.
-_SESSION_STATE = {"reference": None}
-
 # Set by load_and_prepare: rows held out of the fit because of their
 # [ecDHFR] ("overlay", drawn on the figures only), the fitted concentration,
 # and every concentration present (sorted; sets the ring count).
 _PROTEIN_STATE = {"overlay": None, "fit_um": None, "levels": []}
 
 
-def _scale_note():
-    """One line for figure titles/notes stating whether plotted values are
-    session-adjusted. Empty string when no session model is in use."""
-    ref = _SESSION_STATE["reference"]
-    if ref is None:
-        return ""
-    return (f"Values are session-adjusted to the {ref} scale "
-            f"(see gp_session_offsets.csv)")
 
 
 def tested_window(grid):
@@ -431,8 +380,8 @@ def _hatch_untested(ax, grid):
 
 
 def _title_extra(grid):
-    """Optional extra title lines: session-scale note and untested-area note."""
-    lines = [t for t in (_scale_note(), _untested_note(grid), _ring_title_note(grid)) if t]
+    """Optional extra title lines for untested areas and marker rings."""
+    lines = [t for t in (_untested_note(grid), _ring_title_note(grid)) if t]
     return ("\n" + "\n".join(lines)) if lines else ""
 
 
@@ -512,22 +461,6 @@ def _fit_rows_only(df):
     return df[keep].reset_index(drop=True)
 
 
-def _adjust_overlay_for_sessions(info):
-    """Put overlay rows on the reference-session scale with their session's
-    fitted offset, exactly like the fitted rows."""
-    ov = _PROTEIN_STATE.get("overlay")
-    if ov is None or not len(ov) or SESSION_COL not in ov.columns:
-        return
-    offsets = {info["reference"]: 0.0}
-    offsets.update({s: float(b) for s, b in zip(info["others"], info["beta"])})
-    offsets.update({s: 0.0 for s in info.get("unbridged", [])})
-    off = ov[SESSION_COL].map(offsets)
-    missing = sorted(ov.loc[off.isna(), SESSION_COL].dropna().unique())
-    ov[RESPONSE_COL] = ov[MEASURED_COL] - off.fillna(0.0)
-    if missing:
-        print(f"NOTE: session(s) {', '.join(missing)} have no fitted rows, so their "
-              f"other-[{PROTEIN_NAME}] rows can't be put on the {info['reference']} "
-              f"scale; they are drawn as measured.\n")
 
 
 def _ring_count(df):
@@ -776,11 +709,6 @@ def _session_sort_key(label):
     return (1, pd.Timestamp.min, label)
 
 
-def ordered_sessions(grid):
-    """Session labels in chronological order; the first is the reference."""
-    if SESSION_COL not in grid.columns:
-        return []
-    return sorted(grid[SESSION_COL].dropna().unique(), key=_session_sort_key)
 
 
 def read_screen_excel(path):
@@ -842,8 +770,8 @@ def load_and_prepare(path, average_replicates=False):
     average_replicates=False (default): keep every individual measurement
     as its own training row, INCLUDING exact replicates, instead of
     collapsing them into one averaged row. The GP's noise model learns
-    how noisy each condition is FROM this kind of repeated-measurement
-    scatter (see fit_heteroscedastic_gp) -- pre-averaging would throw away
+    a shared measurement-noise variance FROM repeated-measurement
+    scatter -- pre-averaging would throw away
     the single cleanest piece of evidence it has for that (two measurements
     at the identical condition). It also means a condition whose replicates
     genuinely disagree (e.g. one shows protein unfolding and one doesn't)
@@ -861,25 +789,11 @@ def load_and_prepare(path, average_replicates=False):
     affects the GP pipeline. (main() always uses the default, False.)
     """
     df = read_screen_excel(path)
-    df[MEASURED_COL] = df[RESPONSE_COL]
 
     if DATE_COL in df.columns:
         # Clean text labels for display too (a real Excel date cell becomes
         # MM.DD.YY, matching dates typed as text).
         df[DATE_COL] = df[DATE_COL].map(_session_label)
-        df[SESSION_COL] = df[DATE_COL]
-        n_blank = int(df[SESSION_COL].isna().sum())
-        sessions = ordered_sessions(df)
-        if n_blank:
-            print(f"NOTE: '{DATE_COL}' is blank for {n_blank} row(s), so the "
-                  f"per-session offset model is switched off (every row needs a "
-                  f"session for it to be estimable). Fill in the missing dates to "
-                  f"enable it.")
-            df = df.drop(columns=SESSION_COL)
-        else:
-            counts = df[SESSION_COL].value_counts()
-            print(f"Collection sessions found in '{DATE_COL}': "
-                  + ", ".join(f"{s} (n={counts[s]})" for s in sessions) + "\n")
 
     # Rows at a different [ecDHFR] than FIT_PROTEIN_UM are set aside here:
     # drawn on the figures, never fitted (see PROTEIN_COL).
@@ -913,13 +827,10 @@ def load_and_prepare(path, average_replicates=False):
         df.groupby(IV_COLS, as_index=False)
           .agg(**{
               RESPONSE_COL: (RESPONSE_COL, "mean"),
-              MEASURED_COL: (MEASURED_COL, "mean"),
               SAMPLE_COL: (SAMPLE_COL, lambda s: "/".join(s)),
               "n_replicates": (SAMPLE_COL, "count"),
           })
     )
-    # (No SESSION_COL here: an averaged row can mix sessions, so the
-    # per-session offset model is only available with average_replicates=False.)
     print(f"{len(df)} raw rows -> {len(grid)} unique GP training conditions "
           f"(averaged).\n")
     return grid
@@ -929,6 +840,7 @@ def load_and_prepare(path, average_replicates=False):
 # 2. Fit the GP
 # --------------------------------------------------------------------------
 def fit_gp(grid, random_state=0):
+    """Fit the surface with one shared WhiteKernel measurement-noise variance."""
     X = grid[IV_COLS].values.astype(float)
     y_raw = grid[RESPONSE_COL].values.astype(float)
     y_mean, y_std = y_raw.mean(), y_raw.std()
@@ -952,161 +864,11 @@ def fit_gp(grid, random_state=0):
 
 
 # --------------------------------------------------------------------------
-# 2b. Heteroscedastic noise: localize replicate scatter instead of pooling
-# it into one global WhiteKernel number.
-#
-# scikit-learn's GaussianProcessRegressor has no built-in heteroscedastic
-# mode, but it DOES accept alpha as a per-point ARRAY (a known noise
-# variance added to each training point's diagonal entry) rather than a
-# single scalar -- that's the hook this uses. The per-point noise level
-# itself is estimated by a SECOND, much smaller GP:
-#   1. From the handful of conditions that were genuinely measured twice,
-#      compute each one's own empirical variance (a direct, assumption-free
-#      noise estimate at exactly that condition).
-#   2. Fit a small GP to log(variance) vs. (pH, 10MAG, W0, Hexanol), so it
-#      can generalize a little beyond the exact replicate points -- e.g. a
-#      condition immediately next to a known-unstable one should plausibly
-#      also be a bit less certain, not snap back to "typical" one step away.
-#   3. Use that GP's prediction, at every point (or mesh location) the main
-#      model needs, as its per-point alpha.
-#
-# How much to trust each replicate-derived variance (v13 correction):
-#   A variance estimated from n replicates has only nu = n - 1 degrees of
-#   freedom -- nu = 1 for a pair, which is every replicate group here. The
-#   log of such an estimate is (a) BIASED LOW and (b) very noisy, by
-#   amounts that are known exactly (e.g. Bartlett & Kendall 1946):
-#       E[log s^2]   = log sigma^2 + digamma(nu/2) + log(2/nu)
-#                      (for a pair: log sigma^2 - 1.27, i.e. the variance
-#                       is underestimated ~3.5-fold on average)
-#       Var[log s^2] = trigamma(nu/2)   (for a pair: pi^2/2 = 4.93)
-#   Versions up to v12 used the raw log s^2 with no bias correction and let
-#   step 2 estimate its own noise term, capped at 2.0 -- well below the true
-#   4.93. Together that made tight pairs look nearly noise-free (local SD as
-#   low as 0.005 on the 8.3-9 ppm data), so the surface was forced to pass
-#   almost exactly through them, shortening its length scales and inflating
-#   nearby peaks (e.g. +0.12 at one candidate on the 8.3-9 ppm data, above
-#   every measurement near it; on the 6-9 ppm data the effect was small,
-#   <= 0.03). Now each log-variance is bias-corrected and given exactly its
-#   known sampling variance, so the noise model trusts a single pair only as
-#   much as a single pair deserves, and shrinks toward the baseline unless
-#   the evidence is strong (as it is for the C5/B11 pair).
-#
-# Also deliberate:
-#   - Step 2's spatial length scale is optimized only within bounds
-#     (0.1-100 standardized units), so it can't collapse to a bare point.
-#   - The "far from any known replicate" baseline is NOT the average of the
-#     few replicate-derived variances. It is anchored to the homoscedastic
-#     model's own fitted noise level -- the population-informed number from
-#     all 192 points -- and the replicate evidence only adjusts LOCALLY
-#     away from that anchor, up or down. (An earlier finding that the
-#     replicate average came out "noticeably lower" than that anchor was, in
-#     large part, the log-variance bias described above.)
-# --------------------------------------------------------------------------
-def find_replicate_groups(grid):
-    """Every condition measured more than once -- the only direct evidence
-    of how noisy that specific condition is. Returns four arrays, one entry
-    per replicate group:
-      X_noise   -- the condition
-      logvar    -- log of the sample variance, BIAS-CORRECTED (see above)
-      samp_var  -- the known sampling variance of that log-variance
-      raw_sd    -- the plain sample SD, for reporting
-    All empty if there are no true replicates."""
-    dup_mask = grid.duplicated(subset=IV_COLS, keep=False)
-    if not dup_mask.any():
-        e = np.empty(0)
-        return np.empty((0, len(IV_COLS))), e, e, e
-    X_noise, logvar, samp_var, raw_sd = [], [], [], []
-    for key, g in grid[dup_mask].groupby(IV_COLS):
-        vals = g[RESPONSE_COL].values
-        nu = len(vals) - 1
-        var = max(np.sum((vals - vals.mean()) ** 2) / nu, 1e-12)  # guard: literal-zero variance
-        X_noise.append(key)
-        logvar.append(np.log(var) - (digamma(nu / 2) + np.log(2 / nu)))
-        samp_var.append(polygamma(1, nu / 2))
-        raw_sd.append(np.sqrt(var))
-    return (np.array(X_noise, dtype=float), np.array(logvar),
-            np.array(samp_var), np.array(raw_sd))
-
-
-def fit_noise_gp(X_noise, logvar, samp_var, xscaler, baseline_log_noise_var, random_state=0):
-    """The small secondary GP described above. Each (bias-corrected)
-    log-variance enters with its KNOWN sampling variance as its noise
-    (alpha), rather than a noise level fitted from so few points. Returns
-    None if there isn't enough replicate evidence to fit anything (fewer
-    than 2 groups)."""
-    if len(X_noise) < 2:
-        return None
-    Xs_noise = xscaler.transform(X_noise)
-    logvar_centered = logvar - baseline_log_noise_var
-    noise_kernel = (
-        C(1.0, (1e-3, 1e2))
-        * Matern(length_scale=1.0, length_scale_bounds=(1e-1, 1e2), nu=1.5)
-    )
-    noise_gp = GaussianProcessRegressor(
-        kernel=noise_kernel, n_restarts_optimizer=20,
-        normalize_y=False, alpha=samp_var, random_state=random_state,
-    )
-    noise_gp.fit(Xs_noise, logvar_centered)
-    return noise_gp
-
-
-def heteroscedastic_alpha(noise_gp, baseline_log_noise_var, X_points, xscaler, y_std):
-    """Per-point noise VARIANCE, in the standardized-y units the main GP's
-    `alpha` expects, at any set of raw (pH, 10MAG, W0, Hexanol) points. If
-    there's no noise_gp (not enough replicates to fit one), this is just
-    the flat homoscedastic baseline repeated for every point -- i.e. it
-    gracefully degrades to the old behavior."""
-    n = len(X_points)
-    if noise_gp is None:
-        return np.full(n, np.exp(baseline_log_noise_var) / (y_std ** 2))
-    log_adj = noise_gp.predict(xscaler.transform(X_points))
-    var_orig_units = np.exp(log_adj + baseline_log_noise_var)
-    return var_orig_units / (y_std ** 2)
-
-
-def fit_heteroscedastic_gp(grid, random_state=0):
-    """Full pipeline: homoscedastic baseline -> replicate-informed noise-GP
-    -> final main GP fit with that per-point alpha. Returns the same
-    7-tuple fit_gp() does (so everything downstream that unpacks
-    `gp, xscaler, y_mean, y_std, X, y_raw, y` needs no changes), plus 3
-    extra items used only for reporting/plotting the noise model itself:
-    the noise-GP, the baseline log-noise-variance it's anchored to, and
-    the homoscedastic GP it was compared against.
-    """
-    gp_homo, xscaler, y_mean, y_std, X, y_raw, y = fit_gp(grid, random_state=random_state)
-    baseline_log_noise_var = np.log(gp_homo.kernel_.k2.noise_level * (y_std ** 2))
-
-    X_noise, logvar, samp_var, _ = find_replicate_groups(grid)
-    noise_gp = fit_noise_gp(X_noise, logvar, samp_var, xscaler, baseline_log_noise_var,
-                             random_state=random_state)
-    alpha = heteroscedastic_alpha(noise_gp, baseline_log_noise_var, X, xscaler, y_std)
-
-    Xs = xscaler.transform(X)
-    kernel = (
-        C(1.0, (1e-2, 1e2))
-        * Matern(length_scale=[1.0] * len(IV_COLS),
-                 length_scale_bounds=(1e-2, 1e2), nu=2.5)
-        # Tighter cap than the homoscedastic model's -- most of the noise
-        # budget is now explicit, per-point, via alpha; this residual term
-        # is just a safety net for whatever that doesn't capture.
-        + WhiteKernel(noise_level=1e-3, noise_level_bounds=(1e-6, 0.3))
-    )
-    gp = GaussianProcessRegressor(
-        kernel=kernel, n_restarts_optimizer=15,
-        normalize_y=False, alpha=alpha, random_state=random_state,
-    )
-    gp.fit(Xs, y)
-    return gp, xscaler, y_mean, y_std, X, y_raw, y, noise_gp, baseline_log_noise_var, gp_homo
-
-
-# --------------------------------------------------------------------------
-# 2c. Two different uncertainties, reported separately.
+# 2b. Two different uncertainties, reported separately.
 #
 # scikit-learn's gp.predict(..., return_std=True) returns
 #     sqrt( uncertainty about the true surface  +  the fitted WhiteKernel
-#           residual-noise term )
-# and, for the heteroscedastic model, it does NOT include the per-point
-# replicate-based noise (that lives in `alpha`, which predict() never sees).
+#           measurement-noise term )
 # So the single number earlier versions reported as "predicted_std" was a
 # hybrid -- neither of the two quantities you'd actually want:
 #
@@ -1114,52 +876,25 @@ def fit_heteroscedastic_gp(grid, random_state=0):
 #                         free) Normalized Sum at that condition. This is the
 #                         right number for comparing conditions ("is A really
 #                         better than B?"), for the uncertainty maps, and for
-#                         the Part D acquisition score. When a session-offset
-#                         model is in use, it also includes the uncertainty in
-#                         the estimated offset itself.
+#                         the Part D acquisition score.
 #   sd_new_measurement -- the spread you should expect if you prepare and
-#                         measure that condition once more (in a session that
-#                         reads like the reference session): sd_true_value
-#                         plus all measurement noise at that location, local
-#                         replicate-based noise included.
+#                         measure that condition once more: the square root
+#                         of sd_true_value squared plus the shared
+#                         measurement-noise variance.
 # --------------------------------------------------------------------------
 class SurfaceModel:
     """Everything needed to predict from a fitted GP, in physical units."""
 
-    def __init__(self, gp, xscaler, y_mean, y_std, noise_gp=None,
-                 baseline_log_noise_var=None, session=None):
+    def __init__(self, gp, xscaler, y_mean, y_std):
         self.gp, self.xscaler = gp, xscaler
         self.y_mean, self.y_std = y_mean, y_std
-        self.noise_gp, self.baseline = noise_gp, baseline_log_noise_var
-        # session: None, or {"B": n x (k-1) session indicator matrix for the
-        # training rows, "cov_beta": (k-1) x (k-1) covariance of the
-        # estimated offsets, physical units}
-        self.session = session
         k2 = getattr(gp.kernel_, "k2", None)
         self.white = float(k2.noise_level) if isinstance(k2, WhiteKernel) else 0.0
 
-    def _session_jacobian(self, Xs):
-        """d(predicted mean)/d(session offsets), physical units, shape
-        (k-1, m). The surface is fit to (measured - offset), so any error in
-        an offset shifts the fitted surface -- most strongly near data from
-        that session. Used to propagate the offsets' own uncertainty into
-        sd_true_value (delta method; exact for the fitted kernel settings,
-        since with those held fixed the posterior mean is linear in the
-        offsets)."""
-        gp = self.gp
-        W = cho_solve((gp.L_, True), gp.kernel_(gp.X_train_, Xs))  # K^-1 K*, n x m
-        B = self.session["B"]
-        bbar = B.mean(axis=0)
-        return -np.outer(bbar, 1.0 - W.sum(axis=0)) - B.T @ W
-
     def local_noise_var(self, X_raw):
-        """Measurement-noise variance at X_raw, physical units."""
+        """Shared measurement-noise variance at X_raw, physical units."""
         X_raw = np.atleast_2d(np.asarray(X_raw, dtype=float))
-        v = np.full(len(X_raw), self.white)
-        if self.baseline is not None:
-            v = v + heteroscedastic_alpha(self.noise_gp, self.baseline, X_raw,
-                                          self.xscaler, self.y_std)
-        return v * self.y_std ** 2
+        return np.full(len(X_raw), self.white * self.y_std ** 2)
 
     def predict(self, X_raw, chunk=5000):
         """Returns (mean, sd_true_value, sd_new_measurement), physical units."""
@@ -1169,9 +904,6 @@ class SurfaceModel:
             Xs = self.xscaler.transform(X_raw[i:i + chunk])
             mu, sd = self.gp.predict(Xs, return_std=True)
             var_true = np.clip(sd ** 2 - self.white, 0.0, None) * self.y_std ** 2
-            if self.session is not None:
-                J = self._session_jacobian(Xs)
-                var_true = var_true + np.einsum("im,ij,jm->m", J, self.session["cov_beta"], J)
             mus.append(mu * self.y_std + self.y_mean)
             sds_true.append(np.sqrt(var_true))
         mu, sd_true = np.concatenate(mus), np.concatenate(sds_true)
@@ -1185,9 +917,6 @@ class SurfaceModel:
         Xs = self.xscaler.transform(X_raw)
         mu, cov = self.gp.predict(Xs, return_cov=True)
         cov = (cov - self.white * np.eye(len(Xs))) * self.y_std ** 2
-        if self.session is not None:
-            J = self._session_jacobian(Xs)
-            cov = cov + J.T @ self.session["cov_beta"] @ J
         return mu * self.y_std + self.y_mean, (cov + cov.T) / 2
 
 
@@ -1221,163 +950,8 @@ def prob_best(model, X_raw, groups=None, n_draws=20000, random_state=0):
 
 
 # --------------------------------------------------------------------------
-# 2d. Per-session offsets (only when the input has a Date Collected column
-# with 2+ sessions).
-#
-# Why: if one session reads systematically higher or lower than another
-# (instrument sensitivity, protein-stock concentration, day-to-day prep),
-# a GP with no term for that difference has to explain it as structure in
-# pH/Hexanol/10MAG/W0. That's a real risk whenever a design is partly
-# confounded with session -- e.g. here, where one session measured pH
-# {7.0, 7.6, 8.0} x Hexanol {0, 80, 160} and the other the interleaved grid
-# pH {7.2, 7.4, 7.8} x Hexanol {40, 120, 200}, so every step along those
-# axes also changes the session.
-#
-# How: measured = f(pH, 10MAG, W0, Hexanol) + offset[session] + noise, with
-# the first session (chronologically) as the reference (offset 0). The
-# offsets and the GP are estimated together by alternating two exact steps
-# until the offsets stop changing:
-#   1. fit the full heteroscedastic GP to (measured - current offsets);
-#   2. re-estimate the offsets by generalized least squares given that fit
-#      -- the maximum-likelihood offsets for that GP (Rasmussen & Williams
-#      2006, sec. 2.7, "explicit basis functions").
-# In practice this settles in 2-4 rounds; if it hasn't settled after
-# max_iter rounds it stops anyway and says so in the printed report. The offsets are identified mainly by conditions
-# measured in more than one session (a "bridge") and by how smoothly the
-# surface must connect neighboring conditions measured in different
-# sessions. The noise model is fit to offset-corrected values, so a
-# systematic session difference is no longer mistaken for replicate noise.
-#
-# Everything downstream (surface, maxima, plots) is on the reference
-# session's scale; the as-measured values are always kept in MEASURED_COL
-# and shown in hover labels next to the adjusted ones.
+# 2c. Model diagnostics
 # --------------------------------------------------------------------------
-def _session_bridges(grid):
-    """Per session: how many exact conditions it shares with another session."""
-    sessions = ordered_sessions(grid)
-    sess_sets = grid.groupby(IV_COLS)[SESSION_COL].agg(lambda x: frozenset(x))
-    return {s: int(sum(1 for ss in sess_sets if s in ss and len(ss) > 1))
-            for s in sessions}
-
-
-def _offset_sessions(grid):
-    """(reference session, sessions that get a fitted offset, sessions used
-    as measured) -- see OFFSET_REQUIRES_BRIDGE."""
-    sessions = ordered_sessions(grid)
-    if not OFFSET_REQUIRES_BRIDGE:
-        return sessions[0], list(sessions[1:]), []
-    bridges = _session_bridges(grid)
-    bridged = [x for x in sessions if bridges[x] > 0]
-    ref = bridged[0] if bridged else sessions[0]
-    others = [x for x in bridged if x != ref]
-    unbridged = [x for x in sessions if x != ref and x not in others]
-    return ref, others, unbridged
-
-
-def fit_session_offset_gp(grid, random_state=0, max_iter=10, tol=1e-3):
-    sessions = ordered_sessions(grid)
-    ref, others, unbridged = _offset_sessions(grid)
-    n = len(grid)
-    B = np.column_stack([(grid[SESSION_COL] == s).values.astype(float) for s in others])
-    H = np.column_stack([np.ones(n), B])  # intercept + one column per non-reference session
-    y_meas = grid[MEASURED_COL].values.astype(float)
-
-    def fit_with(beta):
-        g = grid.copy()
-        g[RESPONSE_COL] = y_meas - B @ beta
-        return g, fit_heteroscedastic_gp(g, random_state=random_state)
-
-    beta = np.zeros(len(others))
-    fit_no_offset, n_iter = None, 0
-    for n_iter in range(1, max_iter + 1):
-        _, fit = fit_with(beta)
-        if fit_no_offset is None:
-            fit_no_offset = fit
-        gp, y_mean, y_std = fit[0], fit[2], fit[3]
-        z = (y_meas - y_mean) / y_std
-        KiH = cho_solve((gp.L_, True), H)
-        cov_std = np.linalg.inv(H.T @ KiH)
-        coef = cov_std @ (KiH.T @ z)
-        beta_new = coef[1:] * y_std
-        cov_beta = cov_std[1:, 1:] * y_std ** 2
-        change = float(np.max(np.abs(beta_new - beta)))
-        beta = beta_new
-        if change < tol:
-            break
-    # Final fit at exactly the reported offsets.
-    grid_adj, fit = fit_with(beta)
-
-    counts = grid[SESSION_COL].value_counts()
-    sess_per_cond = grid.groupby(IV_COLS)[SESSION_COL].nunique()
-    bridges = _session_bridges(grid)
-    info = {
-        "reference": ref, "others": others, "unbridged": unbridged,
-        "beta": beta, "cov_beta": cov_beta,
-        "se": np.sqrt(np.diag(cov_beta)), "B": B, "n_iter": n_iter,
-        "converged": change < tol, "counts": counts,
-        "n_bridge_conditions": int((sess_per_cond > 1).sum()),
-        "bridges_per_session": bridges,
-        "row_offset": B @ beta,
-    }
-    return grid_adj, fit, fit_no_offset, info
-
-
-def report_session_offsets(info):
-    """Print the session-offset diagnostic and return its report DataFrame."""
-    ref = info["reference"]
-    print(f"Per-session offsets (estimated jointly with the GP surface; reference "
-          f"session = {ref}, n={info['counts'][ref]}):")
-    rows = [{"session": ref, "n_samples": int(info["counts"][ref]), "is_reference": True,
-             "offset_vs_reference": 0.0, "se": 0.0, "approx_95pct_low": 0.0,
-             "approx_95pct_high": 0.0}]
-    for s, b, se in zip(info["others"], info["beta"], info["se"]):
-        lo, hi = b - 1.96 * se, b + 1.96 * se
-        direction = "higher" if b >= 0 else "lower"
-        print(f"  {s} (n={info['counts'][s]}): reads {abs(b):.3f} {direction} than {ref} "
-              f"(SE {se:.3f}; approx. 95% interval {lo:+.3f} to {hi:+.3f})")
-        rows.append({"session": s, "n_samples": int(info["counts"][s]), "is_reference": False,
-                     "offset_vs_reference": b, "se": se,
-                     "approx_95pct_low": lo, "approx_95pct_high": hi})
-    for x in info.get("unbridged", []):
-        print(f"  {x} (n={info['counts'][x]}): NO offset fitted -- it shares no "
-              f"condition with any other session, so an offset couldn't be told "
-              f"apart from a real difference in signal at the conditions it "
-              f"measured. Its values are used exactly as measured, i.e. assumed "
-              f"to be on the same scale as {ref} (see OFFSET_REQUIRES_BRIDGE). "
-              f"Re-measuring one or two earlier conditions in a session like this "
-              f"would let that assumption be checked.")
-        rows.append({"session": x, "n_samples": int(info["counts"][x]),
-                     "is_reference": False, "offset_vs_reference": 0.0, "se": np.nan,
-                     "approx_95pct_low": np.nan, "approx_95pct_high": np.nan})
-    print(f"  Conditions measured in more than one session (the direct bridge "
-          f"between sessions): {info['n_bridge_conditions']}")
-    if info["n_bridge_conditions"] == 0:
-        print("  WARNING: no condition was measured in more than one session, so "
-              "the offset rests entirely on how smoothly the surface connects "
-              "neighboring conditions from different sessions. Treat it with "
-              "caution; measuring a few shared reference conditions in every "
-              "session is the fix.")
-    lonely = [x for x in [ref] + list(info["others"])
-              if info.get("bridges_per_session", {}).get(x, 1) == 0]
-    if info["n_bridge_conditions"] > 0 and lonely:
-        print(f"  WARNING: {', '.join(lonely)} shares no condition with any other "
-              f"session, so its offset can't be told apart from a real difference "
-              f"in signal at the conditions it measured -- the offset absorbs "
-              f"whatever separates those points, on average, from the surface. Its "
-              f"points still inform the surface's SHAPE (how its conditions "
-              f"compare with each other) but not its overall LEVEL. Re-measuring "
-              f"one or two conditions from an earlier session in the same run is "
-              f"the fix.")
-    print(f"  ({info['n_iter']} alternating rounds; "
-          f"{'converged' if info['converged'] else 'NOT fully converged -- stopped at the round limit'}.)")
-    print(f"  From here on, the surface, maxima, and plots are on the {ref} scale: "
-          f"each non-reference measurement minus its session's offset. The SE is "
-          f"conditional on the GP's fitted hyperparameters, so it's slightly "
-          f"optimistic. Its uncertainty IS carried into sd_true_value and the "
-          f"chance-of-being-best estimates.\n")
-    return pd.DataFrame(rows)
-
-
 def report_ard_importance(gp):
     matern = gp.kernel_.k1.k2  # Constant * Matern -> take the Matern part
     print("Learned per-axis length scales (standardized units; SMALLER = the "
@@ -1389,59 +963,15 @@ def report_ard_importance(gp):
 
 
 def report_noise_diagnostic(gp, y_std):
-    """The total measurement noise the final GP assumes at its training
-    points: the per-point replicate-based part (alpha) plus the residual
-    WhiteKernel "safety net" (which can legitimately fit to ~0 when the
-    per-point part already accounts for the scatter)."""
+    """Report the single measurement-noise SD shared by all conditions."""
     white = float(gp.kernel_.k2.noise_level)
-    alpha = np.broadcast_to(np.asarray(gp.alpha, dtype=float), (len(gp.X_train_),))
-    total_sd = np.sqrt(alpha + white) * y_std
-    print(f"Measurement noise assumed by the final GP (physical Normalized-Sum units): "
-          f"typical SD {np.median(total_sd):.4f} (range {total_sd.min():.4f} to "
-          f"{total_sd.max():.4f} across the training points)")
-    print(f"  = per-point, replicate-based noise (see the next diagnostic) + a "
-          f"residual term of SD {np.sqrt(white) * y_std:.4f}.")
+    print(f"Homoscedastic measurement noise (physical Normalized-Sum units): "
+          f"SD {np.sqrt(white) * y_std:.4f} at every condition.")
     print("  (This includes point-to-point scatter the smooth surface can't "
           "explain, which is normally larger than pure measurement noise given "
           "how sparsely/unevenly this design was sampled -- treat the fitted "
           "surface as smoothed, not exact.)")
     print()
-
-
-def report_heteroscedastic_diagnostic(grid, noise_gp, baseline_log_noise_var, xscaler, y_std):
-    baseline_sd = np.sqrt(np.exp(baseline_log_noise_var))
-    print(f"Heteroscedastic noise model -- population baseline SD "
-          f"(physical Normalized-Sum units, same anchor as the homoscedastic "
-          f"model's own fitted noise level): {baseline_sd:.4f}")
-    if noise_gp is None:
-        print("  Fewer than 2 replicate groups -- not enough evidence to localize "
-              "noise at all, so every point uses this same baseline (identical to "
-              "the homoscedastic model).\n")
-        return
-
-    X_noise, _, _, empirical_sd = find_replicate_groups(grid)
-    alpha_orig_sd = np.sqrt(heteroscedastic_alpha(
-        noise_gp, baseline_log_noise_var, X_noise, xscaler, y_std) * y_std ** 2)
-    rows = pd.DataFrame({
-        **{c: X_noise[:, i] for i, c in enumerate(IV_COLS)},
-        "empirical_replicate_sd": empirical_sd,
-        "model_local_sd": alpha_orig_sd,
-    }).sort_values("model_local_sd", ascending=False)
-    print("Per-condition local noise, at every measured-twice condition "
-          "(ranked by the model's localized estimate):")
-    print(rows.round(4).to_string(index=False))
-    ls = float(np.atleast_1d(noise_gp.kernel_.k2.length_scale)[0])
-    print(f"  Localized SD ranges {alpha_orig_sd.min():.4f} to {alpha_orig_sd.max():.4f} "
-          f"across these conditions, vs. one flat {baseline_sd:.4f} for every "
-          f"condition under the homoscedastic model. (empirical_replicate_sd is "
-          f"the raw pair SD, which on average understates the true SD -- the "
-          f"model corrects for that; see the comment above fit_noise_gp.) With "
-          f"only {len(X_noise)} replicate groups, each weighted by its known "
-          f"sampling noise, treat this as a modest, honestly-caveated "
-          f"adjustment. Fitted spatial reach of the noise model: length scale "
-          f"{ls:.2f} (standardized units; bounds 0.1-100).\n")
-
-
 # --------------------------------------------------------------------------
 # 3. Cross-validated comparison: linear vs quadratic vs GP
 # --------------------------------------------------------------------------
@@ -1456,42 +986,33 @@ def analytic_gp_loo(gp, y, y_mean, y_std):
     return loo_mean * y_std + y_mean
 
 
-def compare_models(X, y_measured, gp_fits, row_offset=None):
+def compare_models(X, y_measured, gp_fits):
     """Leave-one-out comparison, always scored against the values AS
     MEASURED, so every model is judged on the same target.
 
-    gp_fits: list of (label, gp, y_train_standardized, y_mean, y_std,
-    offset_vector) -- each GP's LOO prediction of its own training target
-    has offset_vector (physical units, one per row; zeros for a model with no
-    session term) added back before scoring.
-    row_offset: the session offsets (physical units, per row) given to the
-    linear/quadratic baselines too, so they get exactly the same session
-    information as the session-aware GP; None = no session term anywhere.
+    gp_fits: list of (label, gp, y_train_standardized, y_mean, y_std).
     """
     loo = LeaveOneOut()
-    off = np.zeros(len(y_measured)) if row_offset is None else row_offset
-    y_target = y_measured - off
 
     lin = make_pipeline(StandardScaler(), LinearRegression())
-    pred_lin = cross_val_predict(lin, X, y_target, cv=loo) + off
+    pred_lin = cross_val_predict(lin, X, y_measured, cv=loo)
 
     quad = make_pipeline(StandardScaler(), PolynomialFeatures(degree=2, include_bias=False),
                           LinearRegression())
-    pred_quad = cross_val_predict(quad, X, y_target, cv=loo) + off
+    pred_quad = cross_val_predict(quad, X, y_measured, cv=loo)
 
     def r2_rmse(pred):
         r2 = 1 - np.sum((y_measured - pred) ** 2) / np.sum((y_measured - y_measured.mean()) ** 2)
         rmse = np.sqrt(np.mean((y_measured - pred) ** 2))
         return r2, rmse
 
-    sess = "" if row_offset is None else " (+ session offsets)"
     rows = []
-    for name, pred in [("Linear regression (all 4 predictors)" + sess, pred_lin),
-                        ("Quadratic / RSM regression" + sess, pred_quad)]:
+    for name, pred in [("Linear regression (all 4 predictors)", pred_lin),
+                        ("Quadratic / RSM regression", pred_quad)]:
         r2, rmse = r2_rmse(pred)
         rows.append((name, r2, rmse))
-    for label, gp, y_std_units, y_mean, y_std, offset_vec in gp_fits:
-        pred = analytic_gp_loo(gp, y_std_units, y_mean, y_std) + offset_vec
+    for label, gp, y_std_units, y_mean, y_std in gp_fits:
+        pred = analytic_gp_loo(gp, y_std_units, y_mean, y_std)
         r2, rmse = r2_rmse(pred)
         rows.append((label, r2, rmse))
 
@@ -1501,12 +1022,6 @@ def compare_models(X, y_measured, gp_fits, row_offset=None):
     print(f"  {'Model':<{width}s} {'LOO R^2':>10s} {'LOO RMSE':>10s}")
     for name, r2, rmse in rows:
         print(f"  {name:<{width}s} {r2:>10.3f} {rmse:>10.4f}")
-    if row_offset is not None:
-        n_offsets = len(np.unique(np.round(row_offset, 12))) - 1
-        print(f"\n  NOTE: the session offsets were estimated once from all the data "
-              f"and held fixed during leave-one-out, which flatters the "
-              f"session-aware models very slightly ({len(y_measured)} points, "
-              f"{n_offsets} offset(s) -- a small effect).")
 
     n_dup_rows = len(X) - len(np.unique(X, axis=0))
     if n_dup_rows > 0:
@@ -1533,7 +1048,7 @@ def find_surface_maxima(gp, xscaler, X, y_mean, y_std, n_starts=300,
                          cluster_thresh=0.15, random_state=0, model=None):
     """model: the SurfaceModel for this gp (used for the two uncertainty
     columns). If omitted, a plain one is built -- correct for a
-    homoscedastic GP with no session term, e.g. the Part B2 refits."""
+    homoscedastic GP, e.g. the Part B2 refits."""
     if model is None:
         model = SurfaceModel(gp, xscaler, y_mean, y_std)
     bounds_phys = list(zip(X.min(axis=0), X.max(axis=0)))
@@ -1591,7 +1106,7 @@ def annotate_nearest_sample(optima, grid, xscaler):
             opt["nearest_sample_date"] = r[DATE_COL]
         if EXP_COL in grid.columns:
             opt["nearest_sample_exp"] = r[EXP_COL]
-        opt["nearest_sample_measured_" + RESPONSE_COL] = r[MEASURED_COL]
+        opt["nearest_sample_measured_" + RESPONSE_COL] = r[RESPONSE_COL]
     return optima
 
 
@@ -1855,7 +1370,6 @@ def _condition_tooltip_lines(g, mag, w0, model):
     conc = rows[0][PROTEIN_COL] if PROTEIN_COL in g.columns else np.nan
     fitted = bool(rows[0]["_fitted"]) if "_fitted" in g.columns else True
     has_date, has_exp = DATE_COL in g.columns, EXP_COL in g.columns
-    adjusted = _SESSION_STATE["reference"] is not None
 
     if n == 1:
         lines = ["Measured condition"]
@@ -1877,12 +1391,10 @@ def _condition_tooltip_lines(g, mag, w0, model):
         if has_exp and pd.notna(r[EXP_COL]):
             meta.append(f"Exp {_fmt_exp(r[EXP_COL])}")
         label = f"Sample {r[SAMPLE_COL]}" + (f" ({', '.join(meta)})" if meta else "")
-        val = f"{r[MEASURED_COL]:.3f}"
-        if adjusted and abs(r[MEASURED_COL] - r[RESPONSE_COL]) > 5e-4:
-            val += f"  [session-adjusted: {r[RESPONSE_COL]:.3f}]"
+        val = f"{r[RESPONSE_COL]:.3f}"
         lines.append(("\u2022 " if n > 1 else "") + f"{label}: {val}")
     if n > 1:
-        vals = np.array([r[MEASURED_COL] for r in rows], dtype=float)
+        vals = np.array([r[RESPONSE_COL] for r in rows], dtype=float)
         lines.append(f"Replicate mean {vals.mean():.3f}; spread (max - min) "
                      f"{vals.max() - vals.min():.3f}")
     if model is not None:
@@ -2088,14 +1600,12 @@ def plot_interactive(grid, gp, xscaler, y_mean, y_std, optima,
               pointer-events: none; max-width: 460px; line-height: 1.45;
               white-space: pre-line; z-index: 1000; box-shadow: 0 2px 8px rgba(0,0,0,0.3); }}
 """
-    scale_note = _scale_note()
     hatch_key = ("""
   <span class="item"><span class="kdot" style="border-radius:2px;background:
     repeating-linear-gradient(45deg,#888 0 1.5px,#fff 1.5px 5px)"></span>
     hatched = outside the range tested in this dataset (model extrapolation)</span>"""
                  if _is_partly_untested(grid) else "")
-    color_basis = ("session-adjusted value (hover shows both the as-measured and "
-                   "the adjusted value)" if scale_note else "measured value")
+    color_basis = "measured value"
     ring_key = "".join(
         f'\n  <span class="item"><span class="kdot" style="background:{key_single};'
         f'{_ring_box_shadow(r)} margin:0 {4 * min(r, 3)}px"></span>\n    '
@@ -2122,7 +1632,7 @@ def plot_interactive(grid, gp, xscaler, y_mean, y_std, optima,
   {vmin:.3f} to {vmax:.3f}, {_limits_note()}). Black-outlined dots = tested
   conditions, colored by their {color_basis}. Hover over any marker for
   its sample(s), condition, value(s), and the GP's prediction at that
-  spot.{ring_sentence} {scale_note + "." if scale_note else ""} This page has no external
+  spot.{ring_sentence} This page has no external
   dependencies and needs no internet connection to display correctly.
 </div>
 <div class="key">
@@ -2903,7 +2413,6 @@ def plot_gp_interactive_surface(grid, panels, maxima_df, mag_levels, w0_levels,
         "title": {"text": (f"GP-predicted {response_col} surface, one panel per 10MAG x W0 "
                             f"(purple diamonds = local maxima; black = measurements; "
                             f"orange = replicates)"
-                            + (f"<br>{_scale_note()}" if _scale_note() else "")
                             + ("<br>Faded surface = outside the range tested in this "
                                "dataset (model extrapolation)" if partly_untested else "")
                             + (f"<br>Rings mark [{PROTEIN_NAME}]: {_ring_note(grid)}"
@@ -2936,7 +2445,7 @@ def plot_gp_interactive_surface(grid, panels, maxima_df, mag_levels, w0_levels,
 <div id="note">
   One independently rotatable/zoomable panel per 10MAG x W0 combination
   (drag to orbit, scroll to zoom), covering the full pH {list(ph_range)} x
-  Hexanol {list(hex_range)} mM range as the SAME heteroscedastic-noise GP
+  Hexanol {list(hex_range)} mM range as the SAME homoscedastic-noise GP
   surface used everywhere else in this script (see Part A), rendered here
   as height rather than color. Normalized Sum is the height, colored the
   same way as its height (blue = low, red = high, one shared scale and
@@ -2990,73 +2499,32 @@ class AnalysisResults:
 
 
 def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
-         session_offsets=None, n_repeats=400) -> AnalysisResults:
+         n_repeats=400) -> AnalysisResults:
     """Return AnalysisResults containing analysis objects and all reports.
 
+    Responses from all collection runs are used exactly as measured.
     No output files are written; use the CLI to save reports.
-    session_offsets: fit per-session offsets when the input has a
-    Date Collected column with 2+ sessions (False = treat every session as
-    directly comparable; None = use SESSION_OFFSETS at the top of the file).
-    n_repeats: number of Part B2 hold-out refits (see the comment there)."""
-    if session_offsets is None:
-        session_offsets = SESSION_OFFSETS
-    # Start from a clean slate, so a second main() call in the same Python
-    # session never inherits the previous run's session-adjusted labels.
-    _SESSION_STATE["reference"] = None
+    n_repeats: number of Part B2 hold-out refits (see the comment there).
+    """
     tables, figures, html = {}, {}, {}
 
     # ---- Part A: fit and describe the surface ----
     grid = load_and_prepare(xlsx_path)
     report_plot_window(grid)
     report_panel_levels(grid)
-    y_measured = grid[MEASURED_COL].values.astype(float)
-
-    use_sessions = (session_offsets and SESSION_COL in grid.columns
-                    and len(ordered_sessions(grid)) > 1)
-    if use_sessions and not _offset_sessions(grid)[1]:
-        print("NOTE: no collection session shares a condition with another one, so "
-              "no session offsets are fitted (see OFFSET_REQUIRES_BRIDGE): every "
-              "value is used exactly as measured.\n")
-        use_sessions = False
-    if use_sessions:
-        grid, fit, fit_no_offset, sess = fit_session_offset_gp(grid)
-        _SESSION_STATE["reference"] = sess["reference"]
-        tables["gp_session_offsets.csv"] = report_session_offsets(sess)
-        _adjust_overlay_for_sessions(sess)
-        row_offset = sess["row_offset"]
-        session_for_model = {"B": sess["B"], "cov_beta": sess["cov_beta"]}
-    else:
-        if (not session_offsets and SESSION_COL in grid.columns
-                and len(ordered_sessions(grid)) > 1):
-            print("NOTE: session offsets switched off (SESSION_OFFSETS = False) -- "
-                  "all sessions treated as directly comparable.\n")
-        fit = fit_heteroscedastic_gp(grid)
-        fit_no_offset, row_offset, session_for_model = None, None, None
-
-    (gp, xscaler, y_mean, y_std, X, y_raw, y,
-     noise_gp, baseline_log_noise_var, gp_homo) = fit
-    model = SurfaceModel(gp, xscaler, y_mean, y_std, noise_gp=noise_gp,
-                         baseline_log_noise_var=baseline_log_noise_var,
-                         session=session_for_model)
+    y_measured = grid[RESPONSE_COL].values.astype(float)
+    gp, xscaler, y_mean, y_std, X, y_raw, y = fit_gp(grid)
+    model = SurfaceModel(gp, xscaler, y_mean, y_std)
     print("Fitted kernel:", gp.kernel_, "\n")
 
     report_ard_importance(gp)
     report_noise_diagnostic(gp, y_std)
-    report_heteroscedastic_diagnostic(grid, noise_gp, baseline_log_noise_var, xscaler, y_std)
 
-    off = np.zeros(len(grid)) if row_offset is None else row_offset
-    sess_tag = ", + session offsets" if use_sessions else ""
     gp_fits = [
-        (f"Gaussian Process (Matern, ARD, heteroscedastic noise{sess_tag})",
-         gp, y, y_mean, y_std, off),
-        (f"Gaussian Process (homoscedastic{sess_tag} -- for comparison)",
-         gp_homo, y, y_mean, y_std, off),
+        ("Gaussian Process (Matern, ARD, homoscedastic noise)",
+         gp, y, y_mean, y_std),
     ]
-    if fit_no_offset is not None:
-        g0, _, m0, s0, _, _, y0 = fit_no_offset[:7]
-        gp_fits.append(("Gaussian Process (heteroscedastic, NO session offsets -- for comparison)",
-                        g0, y0, m0, s0, np.zeros(len(grid))))
-    compare_models(X, y_measured, gp_fits, row_offset=row_offset)
+    compare_models(X, y_measured, gp_fits)
 
     optima, _ = find_surface_maxima(gp, xscaler, X, y_mean, y_std, model=model)
     optima = annotate_nearest_sample(optima, grid, xscaler)
@@ -3083,13 +2551,11 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
           "  sd_true_value      -- uncertainty about the TRUE value at that condition. "
           "Use this to judge whether two conditions really differ.\n"
           "  sd_new_measurement -- spread to expect if you prepare and measure that "
-          "condition once more (adds measurement noise, including local replicate "
-          "scatter, to sd_true_value).\n"
+          "condition once more (adds the shared measurement noise to "
+          "sd_true_value).\n"
           "  prob_best          -- chance this is the highest of the maxima listed here, "
           "given the model's uncertainty (accounts for nearby maxima being correlated; "
           "does not cover the model itself being wrong).\n"
-          + (f"  Predicted values are on the {_SESSION_STATE['reference']} scale; "
-             f"nearest_sample_measured_{RESPONSE_COL} is as measured.\n" if use_sessions else "")
           + "NOTE: entries flagged 'at_edge_of_tested_range = True' sit at the "
           "boundary of what was actually tested along at least one axis -- "
           "the GP cannot rule out an even better condition beyond that "
@@ -3121,9 +2587,6 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
     # report.
     mag_levels_r, w0_levels_r = panel_levels(grid)
     ph_range_r, hex_range_r = plot_window(grid)
-    # (With session offsets in use, these refits use the offsets estimated
-    # above, held fixed -- re-estimating them inside every refit would
-    # multiply the runtime for little benefit.)
     variability, robustness_df, rph_lin, rhex_lin = run_robustness_analysis(
         grid, mag_levels_r, w0_levels_r, ph_range_r, hex_range_r, n_repeats=n_repeats)
     tables["gp_robustness_summary.csv"] = robustness_df
@@ -3175,8 +2638,7 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
                            top_frac=top_frac)
 
     # ---- Part E: grid-neighbor local maxima (raw-data companion analysis) ----
-    # Model-free by design: uses the values exactly as measured, with no
-    # session offsets applied.
+    # Model-free by design: uses the values exactly as measured.
     df_raw = _fit_rows_only(read_screen_excel(xlsx_path))
     neighbor_grid, _ = build_neighbor_grid(df_raw)
     print(f"\n[Part E] {len(df_raw)} raw rows -> {len(neighbor_grid)} unique grid "
@@ -3201,7 +2663,7 @@ def main(xlsx_path, kappa=1.5, top_frac=0.10, min_distance=10,
 
     figures["grid_maxima_static.png"] = plot_neighbor_static(neighbor_results, mode="moore")
 
-    # ---- Part F: interactive 3-D surface plot (same heteroscedastic GP as
+    # ---- Part F: interactive 3-D surface plot (same homoscedastic GP as
     # everywhere else, rendered as an interactive height-surface) ----
     html["grid_maxima_interactive.html"] = plot_gp_interactive_surface(
                                  grid, panels, maxima_df, mag_levels, w0_levels,
