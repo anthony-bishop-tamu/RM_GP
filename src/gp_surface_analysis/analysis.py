@@ -2225,10 +2225,12 @@ def plot_neighbor_static(results, iv_cols=IV_COLS, response_col=RESPONSE_COL,
         ax.set_ylabel(w0_col)
         ax.set_zlabel(hex_col)
 
-    # Hide any unused trailing subplot slots (harmless no-op when the pH
-    # count divides evenly into the 3-column grid, as it does today).
+    # Remove any unused trailing subplot slots (when the pH count does not
+    # divide evenly into the 3-column grid). Remove rather than hide them:
+    # constrained_layout crashes on a hidden 3-D axes, because its
+    # get_tightbbox returns None ("'NoneType' object has no attribute 'xmin'").
     for k in range(len(ph_levels), nrows * ncols):
-        axes[k // ncols, k % ncols].set_visible(False)
+        axes[k // ncols, k % ncols].remove()
 
     fig.suptitle(
         f"Normalized Sum across the independent-variable grid, faceted by pH\n"
@@ -2236,7 +2238,8 @@ def plot_neighbor_static(results, iv_cols=IV_COLS, response_col=RESPONSE_COL,
         f"local maximum, '{mode}' neighbor definition)",
         fontsize=13,
     )
-    fig.colorbar(sc, ax=axes, shrink=0.6, label=response_col)
+    used_axes = [axes[i // ncols, i % ncols] for i in range(len(ph_levels))]
+    fig.colorbar(sc, ax=used_axes, shrink=0.6, label=response_col)
     plt.close(fig)
     return fig
 
