@@ -173,6 +173,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
+from matplotlib.path import Path
 from matplotlib.legend_handler import HandlerTuple
 from matplotlib.transforms import offset_copy
 import matplotlib.ticker as ticker
@@ -381,7 +382,8 @@ def _hatch_untested(ax, grid):
 
 def _title_extra(grid):
     """Optional extra title lines for untested areas and marker rings."""
-    lines = [t for t in (_untested_note(grid), _ring_title_note(grid)) if t]
+    lines = [t for t in (_untested_note(grid), _ring_title_note(grid),
+                         _replicate_title_note(grid)) if t]
     return ("\n" + "\n".join(lines)) if lines else ""
 
 
@@ -390,7 +392,17 @@ def _ring_title_note(grid):
     if not _ring_legend_entries(grid):
         return ""
     return (f"Ringed markers = other [{PROTEIN_NAME}] concentrations (key at the bottom); "
-            f"markers sharing one condition are drawn side by side, centred on it")
+            f"markers sharing one spot are drawn side by side, ▲ below = true pH position")
+
+
+def _replicate_title_note(grid):
+    """Title line for static figures when any replicate split circle is drawn."""
+    pts = _display_points(grid)
+    keys = [c for c in (PH, HEX, MAG, W0, PROTEIN_COL) if c in pts.columns]
+    if not pts.duplicated(keys).any():
+        return ""
+    return ("Split circles = replicates at one condition: one slice per replicate, "
+            "each colored by its own value; small number = how many")
 
 
 # --------------------------------------------------------------------------
@@ -580,37 +592,108 @@ def _peak_xy(maxima_df, mag, w0):
     return list(zip(p[PH], p[HEX]))
 
 
+def _packed_offsets(widths, gap):
+    """Horizontal centre offsets for markers of the given widths laid side by
+    side, `gap` apart edge to edge, with the whole row centred on 0. Each gap
+    depends only on the two markers beside it, so one large marker doesn't
+    push every other marker in the group away from the true position."""
+    lefts = np.concatenate([[0.0], np.cumsum(np.asarray(widths[:-1]) + gap)])
+    centres = lefts + np.asarray(widths) / 2
+    span = lefts[-1] + widths[-1]
+    return list(centres - span / 2)
+
+
+# Replicate markers on the static figures are this much wider than a plain dot.
+_REP_SCALE = 1.4
+
+
+def _wedge_marker(theta1, theta2):
+    """A pie-slice marker (unit circle sector, apex at the marker centre).
+    Two invisible corner MOVETOs pin matplotlib's marker normalisation to the
+    unit square, so every slice is scaled exactly like a full circle."""
+    w = Path.wedge(theta1, theta2)
+    verts = np.vstack([[[1.0, 1.0], [-1.0, -1.0]], w.vertices])
+    codes = np.concatenate([[Path.MOVETO, Path.MOVETO], w.codes])
+    return Path(verts, codes)
+
+
+def _has_grouped_markers(sub):
+    """True when some marker in the panel needs rings or a replicate split."""
+    if "_rings" in sub.columns and (sub["_rings"] > 0).any():
+        return True
+    keys = [c for c in (PH, HEX, MAG, W0, PROTEIN_COL) if c in sub.columns]
+    return bool(sub.duplicated(keys).any())
+
+
 def _scatter_data(ax, sub, norm, cmap, s=55, linewidth=1.2, zorder=3,
                   stars=(), star_s=380, star_color="purple"):
-    """Measured points on one static pH x Hexanol panel. Exactly the plain
-    dots used before whenever the panel has no ringed ([ecDHFR]) markers.
-    Otherwise each [ecDHFR] gets its concentric rings (see PROTEIN_COL), and
-    markers that would land on the same spot are spread side by side,
-    centred on the true position. Those markers are drawn above the stars,
-    so the stars (stars = their (pH, Hexanol) positions) are re-drawn on top
-    as outlines and stay visible."""
-    if "_rings" not in sub.columns or not (sub["_rings"] > 0).any():
+    """Measured points on one static pH x Hexanol panel. Plain dots, except:
+    - replicates (rows at one exact condition and [ecDHFR]) are drawn as one
+      larger split circle, one slice per replicate colored by its own value
+      (clockwise from 12 o'clock, in the order the hover text lists them),
+      with a small count badge -- the same as the interactive page;
+    - each [ecDHFR] other than the lowest gets its concentric rings (see
+      PROTEIN_COL);
+    - markers that would land on the same spot are packed side by side,
+      centred on the true position, with a small black caret under the row
+      marking that true (pH, Hexanol).
+    Grouped markers are drawn above the stars, so the stars (stars = their
+    (pH, Hexanol) positions) are re-drawn on top as outlines and stay visible."""
+    if not _has_grouped_markers(sub):
         ax.scatter(sub[PH], sub[HEX], c=sub[RESPONSE_COL], cmap=cmap, norm=norm,
                    edgecolor="k", linewidth=linewidth, s=s, zorder=zorder)
         return
-    d = np.sqrt(s)  # dot diameter in points
+    d = np.sqrt(s)  # plain dot diameter in points
     for (ph, hx), markers in _marker_groups(sub):
-        spacing = max(d * _RING_SCALE[min(r, 3)] + 2 * linewidth for _, r in markers) + 2.0
-        grouped = len(markers) > 1 or any(r > 0 for _, r in markers)
+        # Outer diameter of each marker in points: the dot (wider for a
+        # replicate split circle), plus its rings and their white halo.
+        bases = [d * (_REP_SCALE if len(g) > 1 else 1.0) for g, _ in markers]
+        widths = [b + d * (_RING_SCALE[min(r, 3)] - 1.0)
+                  + (2.4 if r > 0 else 1.0) * linewidth
+                  for b, (_, r) in zip(bases, markers)]
+        offsets = _packed_offsets(widths, gap=1.5)
+        grouped = len(markers) > 1 or any(r > 0 or len(g) > 1 for g, r in markers)
         z = zorder + 2 if grouped else zorder  # above the purple/gold stars
-        for k, (g, rings) in enumerate(markers):
-            dx = (k - (len(markers) - 1) / 2) * spacing
+        if len(markers) > 1:
+            # The markers are spread sideways, so none of them need sit at the
+            # true pH: a caret just below the row marks it.
+            tick_tr = offset_copy(ax.transData, fig=ax.figure, x=0,
+                                  y=-(max(widths) / 2 + 3.5), units="points")
+            ax.scatter([ph], [hx], marker="^", s=22, color="black",
+                       edgecolor="white", linewidth=0.6, zorder=z, transform=tick_tr)
+        for (g, rings), dx, base in zip(markers, offsets, bases):
             tr = (offset_copy(ax.transData, fig=ax.figure, x=dx, y=0, units="points")
                   if dx else ax.transData)
             for r in range(min(rings, 3), 0, -1):
-                size = (d * _RING_SCALE[r]) ** 2
+                size = (base + d * (_RING_SCALE[r] - 1.0)) ** 2
                 ax.scatter([ph], [hx], s=size, facecolors="none", edgecolors="white",
                            linewidths=linewidth * 2.4, zorder=z, transform=tr)
                 ax.scatter([ph], [hx], s=size, facecolors="none", edgecolors="black",
                            linewidths=linewidth, zorder=z, transform=tr)
-            ax.scatter(g[PH], g[HEX], c=g[RESPONSE_COL], cmap=cmap, norm=norm,
-                       edgecolor="k", linewidth=linewidth, s=s, zorder=z,
-                       transform=tr)
+            if len(g) == 1:
+                ax.scatter(g[PH], g[HEX], c=g[RESPONSE_COL], cmap=cmap, norm=norm,
+                           edgecolor="k", linewidth=linewidth, s=s, zorder=z,
+                           transform=tr)
+                continue
+            # Split circle: one slice per replicate, thin white dividers.
+            rows = _sorted_replicates(g)
+            step = 360.0 / len(rows)
+            for k, row in enumerate(rows):
+                ax.scatter([ph], [hx], s=base ** 2,
+                           marker=_wedge_marker(90 - (k + 1) * step, 90 - k * step),
+                           color=cmap(norm(row[RESPONSE_COL])), edgecolor="white",
+                           linewidth=0.7, zorder=z, transform=tr)
+            ax.scatter([ph], [hx], s=base ** 2, facecolors="none", edgecolors="black",
+                       linewidths=linewidth * 1.3, zorder=z, transform=tr)
+            # Count badge at the upper right, outside any rings.
+            r_out = (base + d * (_RING_SCALE[min(rings, 3)] - 1.0)) / 2
+            badge_tr = offset_copy(ax.transData, fig=ax.figure,
+                                   x=dx + r_out * 0.72 + 2, y=r_out * 0.72 + 2,
+                                   units="points")
+            ax.text(ph, hx, str(len(rows)), transform=badge_tr, fontsize=6.5,
+                    fontweight="bold", ha="center", va="center", zorder=z + 0.5,
+                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="black",
+                              lw=0.6))
     for sx, sy in stars:
         ax.scatter([sx], [sy], marker="*", s=star_s, facecolors="none",
                    edgecolors="black", linewidths=2.6, zorder=zorder + 3)
@@ -1164,7 +1247,7 @@ def plot_static(grid, gp, xscaler, y_mean, y_std, optima, n_grid=80):
                     ax.scatter([opt[PH]], [opt[HEX]], marker="*", s=380, c="purple",
                                edgecolor="k", linewidth=1, zorder=4)
 
-            ax.set_title(f"10MAG:NLDE {mag:0.1f}:{100 - mag:0.1f}, W0={w0}  ({_n_label(sub)})", fontsize=13)
+            ax.set_title(f"10MAG:NLDE {mag:0.1f}:{100 - mag:0.1f}, W0={w0}\n({_n_label(sub)})", fontsize=13)
             if i == len(mag_levels) - 1:
                 ax.set_xlabel(PH, fontsize=15)
                 ax.tick_params(axis="x", which='major', labelsize=15)
@@ -1257,7 +1340,7 @@ def plot_static_std(grid, gp, xscaler, y_mean, y_std, optima, n_grid=80,
                     ax.scatter([opt[PH]], [opt[HEX]], marker="*", s=380, c="purple",
                                edgecolor="k", linewidth=1, zorder=4)
 
-            ax.set_title(f"10MAG:NLDE {mag:0.1f}:{100-mag:0.1f}, W0={w0}  ({_n_label(sub)})", fontsize=15)
+            ax.set_title(f"10MAG:NLDE {mag:0.1f}:{100-mag:0.1f}, W0={w0}\n({_n_label(sub)})", fontsize=15)
             if i == len(mag_levels) - 1:
                 ax.set_xlabel(PH, fontsize=15)
                 ax.tick_params(axis="x", which='major', labelsize=15)
@@ -1465,8 +1548,20 @@ def plot_interactive(grid, gp, xscaler, y_mean, y_std, optima,
             covered_stars = set()
             for (ph, hx), markers in _marker_groups(sub):
                 left, top = _data_to_css_pct(ph, hx, *axes_window(grid))
-                spacing = max((24 if len(g) > 1 else 14) + 8 * min(r, 3)
-                              for g, r in markers) + 4
+                # Outer diameter of each marker in px: the .pt / .pt.rep box
+                # plus its rings (each ring adds 4 px per side, see
+                # _ring_box_shadow) or, for a ring-less replicate marker, its
+                # 1.5 px white halo.
+                widths = [(24 if len(g) > 1 else 14)
+                          + (8 * min(r, 3) if r > 0 else (3 if len(g) > 1 else 0))
+                          for g, r in markers]
+                offsets = _packed_offsets(widths, gap=3)
+                if len(markers) > 1:
+                    # Spread sideways, so no marker need sit at the true pH: a
+                    # caret just below the row marks it.
+                    markers_html.append(
+                        f'<div class="truepos" style="left:{left:.2f}%; '
+                        f'top:calc({top:.2f}% + {max(widths) / 2 + 2:.1f}px)"></div>')
                 grouped = len(markers) > 1 or any(r > 0 for _, r in markers)
                 near = ([o for o in panel_stars
                          if abs(o[PH] - ph) <= 0.03 and abs(o[HEX] - hx) <= 6]
@@ -1479,8 +1574,7 @@ def plot_interactive(grid, gp, xscaler, y_mean, y_std, optima,
                     + (f", chance of being the best of the {len(optima)} maxima "
                        f"{100 * o['prob_best']:.0f}%" if "prob_best" in o else "")
                     for o in near)
-                for k_m, (g, rings) in enumerate(markers):
-                    dx = (k_m - (len(markers) - 1) / 2) * spacing
+                for (g, rings), dx in zip(markers, offsets):
                     x_css = f"{left:.2f}%" if dx == 0 else f"calc({left:.2f}% + {dx:.1f}px)"
                     ring_css = _ring_box_shadow(rings)
                     tip = "\n".join(_condition_tooltip_lines(g, mag, w0, model)) + star_note
@@ -1583,6 +1677,10 @@ def plot_interactive(grid, gp, xscaler, y_mean, y_std, optima,
   .badge {{ position: absolute; right: -11px; top: -11px; font-size: 9px;
             font-weight: bold; line-height: 11px; padding: 0 3px; background: #fff;
             border: 1px solid #000; border-radius: 6px; pointer-events: none; }}
+  .truepos {{ position: absolute; width: 0; height: 0; transform: translateX(-50%);
+              border-left: 5px solid transparent; border-right: 5px solid transparent;
+              border-bottom: 8px solid black; pointer-events: none; z-index: 2;
+              filter: drop-shadow(0 0 1px #fff); }}
   .pt:hover, .star:hover {{ outline: 2px solid #333; outline-offset: 1px; }}
   .star {{ position: absolute; transform: translate(-50%, -50%); color: purple;
            font-size: 24px; text-shadow: 0 0 2px black, 0 0 2px black;
@@ -1613,7 +1711,8 @@ def plot_interactive(grid, gp, xscaler, y_mean, y_std, optima,
         for c, r, f in _ring_legend_entries(grid))
     ring_sentence = (f" Concentric rings mark [{PROTEIN_NAME}]: {_ring_note(grid)}. "
                      f"Markers that would sit on the same spot are drawn side by "
-                     f"side, centred on it." if ring_key else "")
+                     f"side; the small black ▲ below them marks their true "
+                     f"pH position." if ring_key else "")
 
     html = f"""<!DOCTYPE html>
 <html>
@@ -1824,7 +1923,7 @@ def plot_robustness_variability(grid, variability, ph_lin, hex_lin,
                         min(w0_levels, key=lambda v: abs(v - opt[W0])) == w0):
                     ax.scatter([opt[PH]], [opt[HEX]], marker="*", s=380, c="purple",
                                edgecolor="k", linewidth=1, zorder=4)
-            ax.set_title(f"10MAG={mag}, W0={w0}  ({_n_label(sub)})", fontsize=10)
+            ax.set_title(f"10MAG={mag}, W0={w0}\n({_n_label(sub)})", fontsize=10)
             if i == len(mag_levels) - 1:
                 ax.set_xlabel(PH)
             if j == 0:
@@ -1959,7 +2058,7 @@ def plot_panel_local_maxima(grid, panels, maxima_df, mag_levels, w0_levels,
                     fontsize=9, fontweight="bold", color="purple",
                 )
 
-            ax.set_title(f"10MAG={mag}, W0={w0}  ({_n_label(sub)}, "
+            ax.set_title(f"10MAG={mag}, W0={w0}\n({_n_label(sub)}, "
                          f"{len(peaks)} local maxim{'a' if len(peaks) != 1 else 'um'})",
                          fontsize=10)
             if i == len(mag_levels) - 1:
@@ -2068,7 +2167,7 @@ def plot_followup_regions(grid, panels, optima, mag_levels, w0_levels,
                                edgecolor="k", linewidth=1, zorder=5)
 
             has_region = acq.max() >= threshold
-            ax.set_title(f"10MAG={mag}, W0={w0}  ({_n_label(sub)})"
+            ax.set_title(f"10MAG={mag}, W0={w0}\n({_n_label(sub)})"
                          + ("" if has_region else "  -- no region above threshold"),
                          fontsize=10)
             if i == len(mag_levels) - 1:
